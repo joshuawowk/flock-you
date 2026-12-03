@@ -104,7 +104,7 @@ The split between callback and loop is deliberate: the WiFi task has hard real-t
 
 ## OUI target list (@NitekryDPaul research)
 
-All lowercase, colon-separated. 31 Flock Safety infrastructure prefixes:
+All lowercase, colon-separated. 32 Flock Safety infrastructure prefixes:
 
 ```
 70:c9:4e   3c:91:80   d8:f3:bc   80:30:49   b8:35:32
@@ -114,11 +114,40 @@ All lowercase, colon-separated. 31 Flock Safety infrastructure prefixes:
 70:08:94   58:8e:81   ec:1b:bd   3c:71:bf   58:00:e3
 90:35:ea   5c:93:a2   64:6e:69   48:27:ea   a4:cf:12
 82:6b:f2   ← contributed by Michael / DeFlockJoplin
+b4:1e:52   ← Flock/Falcon/Raven camera OUI (oui-spy-unified-blue, MIT)
 ```
 
 Pre-compiled into a byte table in `setup()` so the matcher stays entirely in IRAM with no flash-resident lookups during callback execution.
 
 Full dataset and methodology: [`datasets/NitekryDPaul_wifi_ouis.md`](datasets/NitekryDPaul_wifi_ouis.md).
+
+Each OUI is tagged with a vendor in `main.cpp`; see [Multi-vendor support](#multi-vendor-support).
+
+---
+
+## Multi-vendor support
+
+The OUI table in `main.cpp` is vendor-aware: every prefix is tagged with a vendor, and each vendor carries a key, a human-readable label, and a category. Today there is exactly one vendor — Flock Safety — because **Flock is currently the only ALPR brand detectable passively over 2.4 GHz WiFi.** Other ALPR vendors (Genetec AutoVu, Leonardo/ELSAG, Motorola/Vigilant, Rekor) run over wired PoE or cellular backhaul and put no WiFi management frames on the air, so a receive-only tool has nothing to key on. That is a limitation of the targets, not of this firmware.
+
+The structure is in place so a new WiFi-visible vendor can be added without touching the detection pipeline:
+
+```c
+enum : uint8_t { VENDOR_FLOCK = 0, /* VENDOR_NEWBRAND, */ VENDOR_COUNT };
+
+static const AlprVendor alprVendors[VENDOR_COUNT] = {
+  { "flock", "Flock Safety", "alpr" },
+  // { "newbrand", "New Brand", "alpr" },
+};
+
+static const OuiTarget target_ouis[] = {
+  { "aa:bb:cc", VENDOR_FLOCK },
+  // { "dd:ee:ff", VENDOR_NEWBRAND },
+};
+```
+
+Add the vendor to the enum and `alprVendors[]`, tag its OUIs in `target_ouis[]`, and — if the brand needs a different frame signature than Flock's wildcard-probe IE fingerprint — add a branch to the sniffer's per-vendor dispatch. Each detection then carries `vendor`, `vendor_label`, and `category` in both the serial log and the Flask JSON line.
+
+**Do not add an OUI without a verified signature.** A broad OUI-only match reintroduces exactly the false positives this branch disabled. New OUIs must come with evidence — a drive-tested capture or a documented vendor allocation. The `b4:1e:52` prefix above is carried from the MIT-licensed [oui-spy-unified-blue](https://github.com/colonelpanichacks/oui-spy-unified-blue) project as a Flock/Falcon/Raven camera OUI.
 
 ---
 
@@ -155,7 +184,7 @@ CRC32 uses the standard `0xEDB88320` polynomial so the same file can be verified
 The firmware emits one JSON line per detection in the same schema the BLE detector uses, so `api/flockyou.py` picks it up with zero changes:
 
 ```json
-{"event":"detection","detection_method":"wifi_oui_addr2","protocol":"wifi_2_4ghz","mac_address":"aa:bb:cc:dd:ee:ff","oui":"aa:bb:cc","device_name":"","rssi":-62,"channel":6,"frequency":2437,"ssid":""}
+{"event":"detection","detection_method":"wifi_wildcard_probe_ie_sig","protocol":"wifi_2_4ghz","mac_address":"aa:bb:cc:dd:ee:ff","oui":"aa:bb:cc","vendor":"flock","vendor_label":"Flock Safety","category":"alpr","device_name":"","rssi":-62,"channel":6,"frequency":2437,"ssid":""}
 ```
 
 `detection_method` values:
@@ -165,6 +194,8 @@ The firmware emits one JSON line per detection in the same schema the BLE detect
 - `wifi_oui_addr1` — *(disabled in firmware)* receiver-side OUI match (the @NitekryDPaul technique)
 - `wifi_oui_addr3` — *(disabled in firmware)* BSSID OUI on mgmt frames; broad OUI-only filter, false-positive prone
 - `wifi_ssid` — SSID keyword match (disabled by default)
+
+Each line also carries `vendor` / `vendor_label` / `category` (e.g. `flock` / `Flock Safety` / `alpr`). These are additive — `api/flockyou.py` keys on `detection_method` and ignores unknown fields, so existing dashboards are unaffected. See [Multi-vendor support](#multi-vendor-support).
 
 ### GPS wardriving
 

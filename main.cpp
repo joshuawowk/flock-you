@@ -120,23 +120,46 @@ static const size_t SSID_KEYWORD_COUNT = sizeof(target_ssid_keywords) / sizeof(t
 #define AUTOSAVE_INTERVAL_MS 60000
 
 // ============================================================
-// TARGET OUI LIST  (all lowercase, colons only)
+// ALPR VENDORS + TARGET OUI LIST  (all lowercase, colons only)
 // ============================================================
+//
+// Each detection is tagged with its vendor so this tool can cover more than
+// Flock as signatures become available. NOTE: Flock Safety is currently the
+// only ALPR brand detectable by passive Wi-Fi — its cameras emit wildcard
+// probe requests from known OUIs. Other ALPR vendors (Genetec AutoVu, Leonardo
+// ELSAG, Motorola/Vigilant, Rekor, …) run on wired/PoE or cellular LTE and emit
+// no catchable 2.4 GHz signature, so there is no second vendor to populate yet.
+// This table is the drop-in point: to add a vendor, (1) list its OUIs below
+// tagged with the vendor, (2) add a per-vendor signature branch in
+// wifiSniffer(), and (3) add a row to alprVendors[].
 
-static const char* target_ouis[] = {
-  "70:c9:4e", "3c:91:80", "d8:f3:bc", "80:30:49", "b8:35:32",
-  "14:5a:fc", "74:4c:a1", "08:3a:88", "9c:2f:9d", "c0:35:32",
-  "94:08:53", "e4:aa:ea", "f4:6a:dd", "f8:a2:d6", "24:b2:b9",
-  "00:f4:8d", "d0:39:57", "e8:d0:fc", "e0:4f:43", "b8:1e:a4",
-  "70:08:94", "58:8e:81", "ec:1b:bd", "3c:71:bf", "58:00:e3",
-  "90:35:ea", "5c:93:a2", "64:6e:69", "48:27:ea", "a4:cf:12",
-  "82:6b:f2"  // contributed by Michael / DeFlockJoplin
+enum : uint8_t { VENDOR_FLOCK = 0, VENDOR_COUNT };
+
+typedef struct { const char* key; const char* label; const char* category; } AlprVendor;
+static const AlprVendor alprVendors[VENDOR_COUNT] = {
+  { "flock", "Flock Safety", "alpr" },
+};
+static const char* vendorKey(uint8_t v)   { return (v < VENDOR_COUNT) ? alprVendors[v].key      : ""; }
+static const char* vendorLabel(uint8_t v) { return (v < VENDOR_COUNT) ? alprVendors[v].label    : "unknown"; }
+static const char* vendorCat(uint8_t v)   { return (v < VENDOR_COUNT) ? alprVendors[v].category : ""; }
+
+typedef struct { const char* oui; uint8_t vendor; } OuiTarget;
+static const OuiTarget target_ouis[] = {
+  {"70:c9:4e",VENDOR_FLOCK},{"3c:91:80",VENDOR_FLOCK},{"d8:f3:bc",VENDOR_FLOCK},{"80:30:49",VENDOR_FLOCK},{"b8:35:32",VENDOR_FLOCK},
+  {"14:5a:fc",VENDOR_FLOCK},{"74:4c:a1",VENDOR_FLOCK},{"08:3a:88",VENDOR_FLOCK},{"9c:2f:9d",VENDOR_FLOCK},{"c0:35:32",VENDOR_FLOCK},
+  {"94:08:53",VENDOR_FLOCK},{"e4:aa:ea",VENDOR_FLOCK},{"f4:6a:dd",VENDOR_FLOCK},{"f8:a2:d6",VENDOR_FLOCK},{"24:b2:b9",VENDOR_FLOCK},
+  {"00:f4:8d",VENDOR_FLOCK},{"d0:39:57",VENDOR_FLOCK},{"e8:d0:fc",VENDOR_FLOCK},{"e0:4f:43",VENDOR_FLOCK},{"b8:1e:a4",VENDOR_FLOCK},
+  {"70:08:94",VENDOR_FLOCK},{"58:8e:81",VENDOR_FLOCK},{"ec:1b:bd",VENDOR_FLOCK},{"3c:71:bf",VENDOR_FLOCK},{"58:00:e3",VENDOR_FLOCK},
+  {"90:35:ea",VENDOR_FLOCK},{"5c:93:a2",VENDOR_FLOCK},{"64:6e:69",VENDOR_FLOCK},{"48:27:ea",VENDOR_FLOCK},{"a4:cf:12",VENDOR_FLOCK},
+  {"82:6b:f2",VENDOR_FLOCK},  // contributed by Michael / DeFlockJoplin
+  {"b4:1e:52",VENDOR_FLOCK},  // Flock/Falcon/Raven camera OUI (oui-spy-unified-blue, MIT)
 };
 static const size_t OUI_COUNT = sizeof(target_ouis) / sizeof(target_ouis[0]);
 
-// Pre-compiled byte table — populated once in setup(), never touched again.
-// Keeps matchOuiRaw entirely in IRAM with no flash-resident function calls.
+// Pre-compiled byte table + per-OUI vendor — populated once in setup(), never
+// touched again. Keeps matchOuiIndex entirely in IRAM with no flash lookups.
 static uint8_t oui_bytes[OUI_COUNT][3];
+static uint8_t oui_vendor[OUI_COUNT];
 
 // ============================================================
 // ALERT QUEUE  (callback → loop, avoids Serial in WiFi task)
@@ -160,6 +183,7 @@ typedef struct {
   uint8_t   mac[6];
   int8_t    rssi;
   uint8_t   channel;
+  uint8_t   vendor;       // ALPR vendor index (VENDOR_*); VENDOR_COUNT = unknown
   char      ssid[33];     // populated for SSID hits
   char      frameKind[12];
 } AlertEntry;
@@ -170,7 +194,8 @@ static volatile size_t alertTail = 0;  // read by loop()
 static portMUX_TYPE    queueMux  = portMUX_INITIALIZER_UNLOCKED;
 
 static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rssi,
-                                    uint8_t ch, const char* ssid, const char* kind) {
+                                    uint8_t ch, const char* ssid, const char* kind,
+                                    uint8_t vendor = VENDOR_COUNT) {
   portENTER_CRITICAL_ISR(&queueMux);
   size_t next = (alertHead + 1) % ALERT_QUEUE_SIZE;
   if (next == alertTail) {                         // drop if full — loop() is behind
@@ -182,6 +207,7 @@ static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rs
   e->type    = type;
   e->rssi    = rssi;
   e->channel = ch;
+  e->vendor  = vendor;
   memcpy((void*)e->mac, mac, 6);
 
   if (ssid)  { strncpy((char*)e->ssid,      ssid, 32); ((char*)e->ssid)[32] = '\0'; }
@@ -400,10 +426,11 @@ static void ouiFromMac(const uint8_t* mac, char* buf, size_t len) {
 
 static void precompileOuis() {
   for (size_t i = 0; i < OUI_COUNT; i++) {
-    const char* o  = target_ouis[i];
+    const char* o  = target_ouis[i].oui;
     oui_bytes[i][0] = (uint8_t)strtol(o,     nullptr, 16);
     oui_bytes[i][1] = (uint8_t)strtol(o + 3, nullptr, 16);
     oui_bytes[i][2] = (uint8_t)strtol(o + 6, nullptr, 16);
+    oui_vendor[i]   = target_ouis[i].vendor;
   }
 }
 
@@ -413,18 +440,20 @@ static inline bool IRAM_ATTR isMulticast(const uint8_t* mac) {
   return mac[0] & 0x01;
 }
 
-static bool IRAM_ATTR matchOuiRaw(const uint8_t* mac) {
+static int IRAM_ATTR matchOuiIndex(const uint8_t* mac) {
   // Locally-administered (randomised) MACs have bit 1 of byte 0 set.
   // Fixed infrastructure devices never use them — skip immediately.
-  if (mac[0] & 0x02) return false;
+  if (mac[0] & 0x02) return -1;
 
   for (size_t i = 0; i < OUI_COUNT; i++) {
     if (mac[0] == oui_bytes[i][0] &&
         mac[1] == oui_bytes[i][1] &&
-        mac[2] == oui_bytes[i][2]) return true;
+        mac[2] == oui_bytes[i][2]) return (int)i;
   }
-  return false;
+  return -1;
 }
+// Thin bool wrapper kept for the (currently disabled) broad addr1/addr3 paths.
+static inline bool IRAM_ATTR matchOuiRaw(const uint8_t* mac) { return matchOuiIndex(mac) >= 0; }
 
 static char* strcasestr_local(const char* haystack, const char* needle) {
   if (!*needle) return (char*)haystack;
@@ -850,7 +879,7 @@ static void fyPromotePrevSession() {
 // we don't embed GPS here because there's no on-device AP / phone link.
 
 static void emitDetectionJSON(const char* mac, const char* method,
-                              int8_t rssi, uint8_t ch, const char* ssid) {
+                              int8_t rssi, uint8_t ch, const char* ssid, uint8_t vendor) {
   char ssidEsc[sizeof(((FYDetection*)0)->ssid) * 6 + 1];
   jsonEscape(ssidEsc, sizeof(ssidEsc), ssid ? ssid : "");
   char oui[9];
@@ -859,18 +888,23 @@ static void emitDetectionJSON(const char* mac, const char* method,
          &mbytes[0], &mbytes[1], &mbytes[2], &mbytes[3], &mbytes[4], &mbytes[5]);
   ouiFromMac(mbytes, oui, sizeof(oui));
 
+  // vendor/vendor_label/category are additive fields; the Flask dashboard keys
+  // on detection_method and ignores unknown keys, so older dashboards still work.
   dualPrintf(
       "{\"event\":\"detection\","
       "\"detection_method\":\"wifi_%s\","
       "\"protocol\":\"wifi_2_4ghz\","
       "\"mac_address\":\"%s\","
       "\"oui\":\"%s\","
+      "\"vendor\":\"%s\","
+      "\"vendor_label\":\"%s\","
+      "\"category\":\"%s\","
       "\"device_name\":\"\","
       "\"rssi\":%d,"
       "\"channel\":%u,"
       "\"frequency\":%u,"
       "\"ssid\":\"%s\"}\n",
-      method, mac, oui, rssi,
+      method, mac, oui, vendorKey(vendor), vendorLabel(vendor), vendorCat(vendor), rssi,
       (unsigned)ch, (unsigned)channelFreqMhz(ch), ssidEsc);
 }
 
@@ -1153,7 +1187,9 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
   // wifi_wildcard_probe (OUI + wildcard only, no IE check) was removed here.
   // Suggest superseded by the IE fingerprint path: it uses the same wildcard
   // and OUI gates and adds verification on probe IE fields.
-  if (matchOuiRaw(hdr->addr2)) {
+  int oidx = matchOuiIndex(hdr->addr2);
+  if (oidx >= 0) {
+    uint8_t vendor = oui_vendor[oidx];
     if (type == WIFI_PKT_MGMT) {
       uint8_t fc0     = hdr->frame_ctrl & 0xFF;
       uint8_t ftype   = (fc0 >> 2) & 0x03;
@@ -1167,9 +1203,17 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
         // ALL (-1). A found-but-nonzero (0) means legit directed probe; do
         // not retry — it would mis-classify.
         if (r == -1 && bodyLen > 4) r = isWildcardProbeIE(body, bodyLen - 4);
-        if (r == 1 && fyProbeBodyFlockIeSigPrimary(body, bodyLen)) {
-          enqueueAlert(ALERT_WILDCARD_PROBE_IE_SIG, hdr->addr2, rssi, ch,
-                       nullptr, "probe_req");
+        // Per-vendor signature dispatch. Flock is the only populated vendor; a
+        // new vendor adds its own `else if (vendor == VENDOR_X)` branch with its
+        // own IE/probe signature check. A vendor-specific gate (not OUI-only) is
+        // what keeps false positives at ~zero.
+        if (r == 1) {
+          bool sigHit = false;
+          if (vendor == VENDOR_FLOCK) sigHit = fyProbeBodyFlockIeSigPrimary(body, bodyLen);
+          if (sigHit) {
+            enqueueAlert(ALERT_WILDCARD_PROBE_IE_SIG, hdr->addr2, rssi, ch,
+                         nullptr, "probe_req", vendor);
+          }
         }
       }
     }
@@ -1299,15 +1343,15 @@ static void drainAlertQueue() {
                  e.frameKind, macStr, e.ssid, e.rssi, e.channel,
                  (idx >= 0) ? (int)fyDet[idx].count : 0);
     } else {
-      dualPrintf("[flockyou] DETECT-OUI mac=%s oui=%s rssi=%d ch=%u addr=%s count=%d\n",
-                 macStr, oui, e.rssi, e.channel,
+      dualPrintf("[flockyou] DETECT-OUI vendor=%s mac=%s oui=%s rssi=%d ch=%u addr=%s count=%d\n",
+                 vendorLabel(e.vendor), macStr, oui, e.rssi, e.channel,
                  e.frameKind[0] ? e.frameKind : "addr2",
                  (idx >= 0) ? (int)fyDet[idx].count : 0);
     }
 
     // Flask-compatible JSON line (parsed by api/flockyou.py over USB CDC).
     emitDetectionJSON(macStr, method, e.rssi, e.channel,
-                      (e.type == ALERT_SSID) ? e.ssid : "");
+                      (e.type == ALERT_SSID) ? e.ssid : "", e.vendor);
 
     // Audio feedback:
     //   - NEW MAC  → two fast ascending beeps (clearly distinct sound)
